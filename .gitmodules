@@ -1,0 +1,3 @@
+[submodule "fprime-tutorial-hello-world"]
+	path = fprime-tutorial-hello-world
+	url = https://github.com/fprime-community/fprime-tutorial-hello-world.git
