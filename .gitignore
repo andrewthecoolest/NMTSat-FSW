@@ -19,9 +19,13 @@ __pycache__/
 *.pyo
 .venv/
 venv/
+fprime-venv/
 
 # editor
 .vscode/
 .idea/
 *.swp
 *.swo
+
+# personal working notes
+todo.txt
