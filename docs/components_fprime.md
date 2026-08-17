@@ -1,180 +1,331 @@
-
-
-
 # NMTSat F´ Component Types
 
-Prospective F´ component kinds for each current instrument, to seed a draft topology.
+F´ links are pinned to **v4.2.2** (`nmtsat-fprime/lib/fprime`), also readable
+offline under `lib/fprime/docs/`.
 
-**Type** = F´ component kind:
-- **Active** — owns thread + queue.
-- **Passive** — no thread, no queue, runs on the caller's thread.
-- **Queued** — has a queue but no thread.
+## Component kinds
+
+| Kind | Thread | Queue |
+|------|--------|-------|
+| **Passive** | runs on the caller's thread | no |
+| **Queued** | drains on a borrowed thread | yes |
+| **Active** | owns one | yes |
+
+Components dont each other directly. A component invokes an **output
+port** and the topology wires it to an **input port** of another component. The
+input port's kind decides which thread the handler runs on:
+
+| Port kind | Handler runs on | Protection |
+|-----------|-----------------|------------|
+| `sync` | the caller's thread | none |
+| `guarded` | the caller's thread | component-wide mutex |
+| `async` | the component's own thread or a borrowed one | queue serializes |
 
 
-## Ports
+*F´:* [ports/components/topologies][fp-ports-comps] · [state
+machines][fp-sm] (dispatch example) · [commands, events, channels,
+params][fp-cmd-evt]
 
-Components never call each other directly. A component invokes an **output port** and the topology wires it to an **input port** of another component.
-
-| Port kind | Handler runs on | Protection | Ladder rung |
-|-----------|-----------------|------------|-------------|
-| sync | caller's thread | none | passive + sync |
-| guarded | caller's thread | component-wide mutex | passive + guarded |
-| async | component's own thread (active) or a borrowed thread (queued) | queue serializes | queued / active |
-
-**Special ports** every component gets (wired to the framework services below): `cmdIn`/`cmdResponseOut` (commands), `tlmOut` (telemetry → TlmChan), `logOut` (events → EventLogger), `timeGetPort` (timestamps → Time), `prmGet`/`prmSet` (params → PrmDb), `schedIn` (rate-group tick), `pingIn`/`pingOut` (Health).
-
+---
 
 ## Subsystem managers
 
-| Component | Type | Notes |
+| Component | Kind | Notes |
 |-----------|------|-------|
-| Payload manager | Active | One thread, one heartbeat for all payload instruments. Owns control + health + EPS-mediated recovery (fault detect → power-cycle load switch → re-init). Rolls instrument health into subsystem health. |
-| ADCS manager | Active | Owns passive ADCS sensors/actuators, runs the control loop, and emits telemetry and health on its own tick. |
-| Mode manager | Queued | Spacecraft mode: PRE-DEPLOY / SAFE / NOMINAL / SCIENCE / COMMS (~1 Hz). Requests arrive from several threads (ground cmd, EPS low-battery, radio LOS timeout, ADCS tumble, HK over-temp); decisions are periodic → queued. A flat **policy peer** that requests transitions, it does not own other managers. |
+| Mode manager | Queued | Different modes Pre-deploy, Normal, Safe, etc. Requests arrive from several threads (ground command, EPS low battery, radio timeout, ADCS tumble, HK over-temp) and decisions are periodic. No managers of managers, so this just publishes a state that others can read. |
+| ADCS manager | Queued | Owns the passive ADCS sensors and actuators and runs the control loop on the 10 Hz group. |
+| System manager | Queued | A control plane for system. Owns instrument control, health, and hardware recovery (fault detect → power-cycle rail → re-init). Ticked at some frequency, suggest 1Hz. |
 
-> **PRE-DEPLOY**: first-boot inhibit mode with payload off, TX and burnwires blocked, RX + housekeeping only until the launch-mandated hold-off passes and ground gives GO. Deploy inhibit must also be enforced in hardware, not software alone.
+**Why queued and not active.** Every call these managers make downward is
+bounded so none of them can block, so none of them needs a thread. The gain 
+isnt the saved threads, its that `Svc::Health` pinging a *queued* manager 
+proves their tick chains are alive, where pinging an *active* one proves only 
+that the one thread is draining its queue.
 
-## Power
+Make one of these active only when a device genuinely needs a long transaction,
+and even then prefer an active *driver* for that one device. Put the thread
+where the blocking is, not one level up. The star tracker is one of the only 
+components in this design that can earns a thread on compute rather than I/O.
 
-| Component | Type | Notes |
+*F´:* [app-manager-driver][fp-amd] (this layering) ·
+[manager-worker][fp-manager-worker] · [health checking][fp-health-pattern] ·
+[`Svc::Health`][sdd-health] · [`Svc::Ping`][sdd-ping] · [`Svc::Sched`][sdd-sched]
+
+---
+
+## Deploy controller
+
+The burnwire deploys are one queued controller, not many passive components.
+
+| Component | Kind | Notes |
 |-----------|------|-------|
-| EPS | Passive | Low rate (~1KB/s). Rate-group driven for telemetry reads. Potentially used for manager-mediated instrument power-cycle recovery. |
-
-## Payload
-
-| Component | Type | Notes |
-|-----------|------|-------|
-| VLF receiver | Passive (control) + buffered data plane | Control/health interface owned by Payload manager (passive, low rate). Raw ~100KB/s stream rides a buffered data-plane path (`Svc::BufferManager` → framer → storage/downlink), not the manager thread. Mission-critical uptime via manager health loop. |
-| Search coil magnetometer | Passive (control) + buffered data plane | Same split-plane pattern as VLF. Shares boom with VHF beacon antenna. |
-| Beacon transmitter | Passive | Write, VERY LOW (<1KB/s). Command-driven (acts on event, not tick). No thread needed. 150/400/1067 MHz. |
-| Optics (TBD) | TBD | Secondary, still being evaluated; no longer in systems diagrams. Deferred. |
-
-## Radio
-
-| Component | Type | Notes |
-|-----------|------|-------|
-| Link / X/UHF radio | Active | >10MB/s, blocking I/O + async/interrupt-driven RX → thread justified. Most sensitive trust boundary: uplink command path. Concentrate command validation / auth here. |
-
-## ADCS
-
-| Component | Type | Notes |
-|-----------|------|-------|
-| Navigation magnetometer | Passive | LOW (~1KB/s). Polled under ADCS manager. |
-| Star tracker | Active | Heavy compute / star-pattern matching. Might be own computer, otherwise priority justified. |
-| Sun sensor | Passive | LOW. Polled under ADCS manager. |
-| Gyroscope | Passive | LOW. Polled under ADCS manager. |
-| Magnetorquer | Passive | Write, LOW. Command/loop-driven actuator, no thread. |
-| Reaction wheel | Passive | Read/Write, LOW. Command/loop-driven; telemetry polled under ADCS manager. |
-
-## Navigation
-
-| Component | Type | Notes |
-|-----------|------|-------|
-| GPS receiver | Passive | LOW (~1KB/s). Rate-group / manager polled. |
-
-## General sensors
-
-Passive sensors on a slow housekeeping (HK) rate group, with a thin HK monitor doing freshness + status rollup.
-
-| Component | Type | Notes |
-|-----------|------|-------|
-| Thermal / various (TBD) | Passive | Distributed sensors, low rate. Polled on the slow HK rate group. No queue. |
-| HK monitor | Passive | Ticked by the slow HK rate group. Reads all HK channels, stamps last-good time per channel, emits per-channel status (OK/STALE/FAIL) + one aggregate `HK_HEALTH`. Passive because it's pure poll-and-report. |
-
-## Deployables
-
-The four burnwire deploys are one Queued deploy controller on a slow rate group, not four passive components.  
-
-| Component | Type | Notes |
-|-----------|------|-------|
-| Deploy controller | Queued | Single controller for all burnwire channels (VLF antenna, VHF beacon antenna / search coil boom, UHF antenna, solar panel). |
-
-**Channels driven by the controller** (each an arm/fire two-step, guarded):
+| Deploy controller | Queued | Single controller for all burnwire channels. Runs on the a rate group. |
 
 | Channel | Notes |
 |---------|-------|
-| VLF antenna deploy | Burnwire. Irreversible. |
-| VHF beacon antenna / search coil boom deploy (TBD) | Burnwire. Shared boom (beacon antenna + search coil). Irreversible. |
-| UHF antenna deploy (TBD) | Burnwire. Irreversible. |
 | Solar panel deploy | Burnwire. Irreversible. |
+| UHF antenna deploy (TBD) | Burnwire, Irreversible. |
+| VLF antenna deploy | Burnwire, Irreversible. |
+| VHF beacon antenna / search coil boom deploy (TBD) | Burnwire, Irreversible with Shared boom. |
 
-**Why Queued, not Passive:**
-- **CPU-cheap timing.** The burn is a state machine on a slow rate group: each tick reads the clock, checks the deadline, advances state; most ticks are `IDLE → return`. 
-- **Fails closed.** Arm/fire arrive on the CmdDispatcher thread; the burn timer advances on the rate-group thread. Same state but two separate threads. Queued serializes both onto one borrowed (rate-group) thread → single-threaded state access, no mutex. And if the rate group dies, a FIRE only *enqueues*; it never dispatches → the GPIO never latches ON with no timer to turn it off. Passive would fail **open** (latch ON with nothing to clear it); queued fails **closed**. For ordnance, fail-closed.
-- **Health-visible.** `Svc::Health` can only ping components that have a queue. A queued controller is a ping target and a passive one is invisible to Health.
-- **Cross-deploy interlock.** One place to enforce "never fire two burnwires at once" (double current draw on a cold battery), because all channels share one thread and one state machine.
+**Why queued, not passive:**
 
+Similar logic with the subsystem managers.
+- **Fails closed.** Burn command arrives on the CmdDispatcher thread,
+  the burn timer advances on the rate-group thread. Same state, two threads.
+  Queued serializes both onto one borrowed thread, a single-threaded state
+  access with no mutex. And if the rate group dies, a FIRE only *enqueues*. It never
+  dispatches, so a GPIO can't be latched high with no timer left alive to lower
+  it. A passive design would fail **open**. Makes sense to design a fail closed.
+- **Health-visible.** `Svc::Health` can only ping a component that has a queue,
+  so multiple passive components would be unpingable.
+- **Cross-deploy interlock.** A manager means theres one place to enforce 
+  "never fire two burnwires at once" because all channels share one thread and 
+  one state machine.
+- **CPU-cheap.** The burn is a state machine: each tick reads the clock, checks
+  the deadline, advances state. We're not using up unnecessary threads or sleeping
+  for multiple seconds at a time.
 
-## F´ Defaults
+**Rate: Make sure not too slow.** The tick period is the quantization error
+on every deadline in the burn state machine. At 0.1 Hz a 3-second burn can be
+overrun by 10 s. At 10 Hz its only 100 ms.
 
-> Kinds below verified against F´ `devel` (commit `8818e15`), *not* a tagged release. A pinned version may differ — re-check when the version is chosen (e.g. `ActiveLogger` was renamed `EventManager`).
+*F´:* [rate group][fp-rate-group-pattern] ·
+[`Svc::ActiveRateGroup`][sdd-activerategroup] ·
+[`Svc::CmdDispatcher`][sdd-cmddisp] · [`Svc::CmdSequencer`][sdd-cmdsequencer]
+(campaign as data) · [state machines][fp-sm] (burn FSM in FPP)
 
-**Command & sequencing**
+---
 
-| Component | Type | Role |
+## Power and housekeeping
+
+| Component | Kind | Notes |
+|-----------|------|-------|
+| EPS | Passive | Low rate (~1 KB/s). Rate-group driven telemetry reads plus load switching on demand. Used for manager-mediated instrument power-cycle recovery. |
+| HK monitor | Passive | Ticked by the slow HK rate group. Reads all HK channels and stamps a last-good time per channel. Its job is tracking freshness, so that a sensor can be marked as stale and begin the process for hardware recovery. A temperature sensor cannot be pinged by Health, but we can manage with this. |
+| Thermal / various (TBD) | Passive | Distributed sensors, low rate, polled on the slow HK group. list does not exist yet. |
+
+*F´:* [rate group][fp-rate-group-pattern] ·
+[`Svc::SystemResources`][sdd-sysres] (CPU/mem/uptime, already exists)
+
+---
+
+## Payload
+
+Control is passive and cheap and runs on the payload manager's
+borrowed thread. IO is handled differently, look at Buffers note below
+
+| Component | Kind | Notes |
+|-----------|------|-------|
+| VLF receiver | Passive + data plane | E-field component of the VLF measurement, ~100 KB/s. |
+| Search coil magnetometer | Passive + data plane | B-field component, ~100 KB/s. |
+| Beacon transmitter | Passive | Write, very low rate (<1 KB/s). Must not transmit in PRE-DEPLOY mode. |
+
+Optics out of draft for now.
+
+### Buffers and the data plane
+
+Bulk data in F´ moves as `Fw::Buffer`, which is a pointer and a size, not the
+bytes. Passing a 100 KB buffer between components costs what passing a status
+code costs, because you are enqueuing a descriptor.
+
+**Backpressure is the part that bites.** `Svc::BufferManager` is a fixed pool
+with no dynamic allocation after init. A consumer slower than its producer does
+not merely fall behind: buffers stop being returned, the pool drains, and the
+producer is forced to drop samples or stall. 
+
+Open: whether science leaves via data products (structured, catalogued) or as
+plain files. Records have to be declared either way.
+
+*F´:* [buffer pools][fp-buffer-pool] · [memory allocation][fp-mem-alloc] ·
+[data products][fp-dp] / [how-to][fp-dp-howto] ·
+[`Svc::DpManager`][sdd-dpmanager] · [`Svc::DpWriter`][sdd-dpwriter] ·
+[`Svc::BufferManager`][sdd-buffermanager]
+
+---
+
+## Radio
+
+| Component | Kind | Notes |
+|-----------|------|-------|
+| Link / X-UHF radio | Active | >10 MB/s, blocking I/O. |
+
+Active for two reasons. Its liveness must be independent of the rest of the
+system. If the tick chain dies, the one thing that must still work is the path
+that lets ground through GDS fix it. Its also the most sensitive trust boundary 
+on the spacecraft: uplink command validation belongs here, before anything reaches 
+the deframer.
+
+*F´:* [implement a radio manager][fp-radio-howto] ·
+[communication adapter interface][fp-cai] (the contract a radio must meet) ·
+[custom framing][fp-framing] · [`Svc::ComStub`][sdd-comstub] ·
+[`Svc::ComQueue`][sdd-comqueue] · [ground interface][fp-ground-if]
+
+---
+
+## ADCS
+
+**This design assumes ADCS lives in our software**, not in an ADCS unit. If
+that assumption changes, the six components below collapse into a single bus
+client and the ADCS manager becomes a thin wrapper.
+
+All passive, all polled by the ADCS manager on its borrowed thread.
+
+| Component | Kind | Notes |
+|-----------|------|-------|
+| Navigation magnetometer | Passive | B-field vector for attitude determination. Low rate. |
+| Gyroscope | Passive | Angular rate. Low rate. |
+| Sun sensor | Passive | Coarse sun vector. Low rate. |
+| Magnetorquer | Passive | Write. Command/loop-driven actuator. |
+| Reaction wheel (×3) | Passive | Read/write. Command/loop-driven. |
+| Star tracker | **Active** | Heavy compute. A star-pattern matching system has data-dependent runtime, which must not run on a borrowed rate-group thread. If on COTS, this turns into a passive components for controls. |
+
+*F´:* [app-manager-driver][fp-amd] (manager owns the sensors, sensors own the
+bus) · [develop a device driver][fp-driver-howto]
+
+---
+
+## Navigation
+
+| Component | Kind | Notes |
+|-----------|------|-------|
+| GPS receiver | Passive | Low rate (~1 KB/s). |
+
+---
+
+## Drivers
+
+Change if needed. Just boilderplate if not using Linux.
+
+| Component | Kind | Notes |
+|-----------|------|-------|
+| GPIO driver | Passive | Implements `DiscreteWrite` / `DiscreteRead`. |
+| ADC driver | Passive | Implements `AnalogRead`. |
+| Bus driver | Passive | Implements `BusXfer`. Wraps whatever the inter-board transport turns out to be. |
+| Watchdog driver | Passive | What `Svc::Health` strokes. Hardware backstop for software. |
+
+On Linux these map onto existing F´ drivers: [`Drv::LinuxGpioDriver`][drv-gpio],
+[`Drv::LinuxI2cDriver`][drv-i2c], [`Drv::LinuxSpiDriver`][drv-spi],
+[`Drv::LinuxUartDriver`][sdd-linuxuart].
+
+*F´:* [develop a device driver][fp-driver-howto] · [porting guide][fp-porting] ·
+[supported platforms][fp-platforms] · [`Svc::WatchDog`][sdd-watchdog] port ·
+[bare metal][fp-baremetal]
+
+---
+
+## F´ framework components
+
+Provided by the framework rather than written by us. Names link to each
+component's SDD. Most arrive as [subtopologies][fp-subtopologies] rather than
+hand-instantiated: `CdhCore`, `ComFprime`, `FileHandling`, `DataProducts`.
+
+**Command and sequencing**
+
+| Component | Kind | Role |
 |-----------|------|------|
-| Svc::CmdDispatcher (`CommandDispatcher`) | Active | Routes ground commands to component handlers; tracks responses. |
-| Svc::CmdSequencer | Active | Runs uploaded command-sequence (`.seq`) files. The deployment campaign lives here as data, not compiled logic. Can reorder/abort from the ground. |
+| [`Svc::CmdDispatcher`][sdd-cmddisp] | Active | Routes ground commands to component handlers; tracks responses. |
+| [`Svc::CmdSequencer`][sdd-cmdsequencer] | Active | Runs uploaded `.seq` command-sequence files. The deployment campaign should live here as data, not compiled logic, so the ground can reorder or abort it. |
 
-**Telemetry & events**
+**Telemetry and events**
 
-| Component | Type | Role |
+| Component | Kind | Role |
 |-----------|------|------|
-| Svc::TlmChan *or* Svc::TlmPacketizer | Active | Telemetry store + downlink. Packetizer is more bandwidth-efficient. |
-| Svc::EventManager (+ ActiveTextLogger) | Active | Event (EVR) logging + downlink. (Formerly `Svc::ActiveLogger`.) |
+| [`Svc::TlmChan`][sdd-tlmchan] or [`Svc::TlmPacketizer`][sdd-tlmpacketizer] | Active | Telemetry store and downlink. The packetizer is more bandwidth-efficient. |
+| [`Svc::EventManager`][sdd-eventmanager] (+ [`ActiveTextLogger`][sdd-textlogger]) | Active | Event (EVR) logging and downlink. Instance is named `events`. |
 
-**Time & parameters**
+**Time and parameters**
 
-| Component | Type | Role |
+| Component | Kind | Role |
 |-----------|------|------|
-| Svc::Time (platform impl: PosixTime / ChronoTime / OsTime) | Passive | Timestamps for all telemetry/events. |
-| Svc::PrmDb | Active | Non-volatile parameter store. Used to track one-time deployments. Persist = **blocking flash write**; keep off the CmdDispatcher thread. |
+| [`Svc::PosixTime`][sdd-posixtime] / [`OsTime`][sdd-ostime] / `ChronoTime` | Passive | Timestamps for all telemetry and events. |
+| [`Svc::PrmDb`][sdd-prmdb] | Active | Non-volatile parameter store. A place to latch one-time deployments. Persisting is a blocking flash write; keep it off the CmdDispatcher thread. |
 
 **Rate groups (the tick chain)**
 
-| Component | Type | Role |
+| Component | Kind | Role |
 |-----------|------|------|
-| base tick source (platform timer / Drv) | — | Issues the base cycle. |
-| Svc::RateGroupDriver | Passive | Divides the base tick into per-group cycles. |
-| Svc::ActiveRateGroup (×N) | Active | One per rate (e.g. fast ADCS control loop; slow HK/deploy). Each owns a thread. Everything passive hangs off these. |
+| Base tick source (platform timer / Drv) | — | Issues the base cycle. |
+| [`Svc::RateGroupDriver`][sdd-rgdriver] | Passive | Divides the base tick into per-group cycles. |
+| [`Svc::ActiveRateGroup`][sdd-activerategroup] (×N) | Active | One per rate. 10 Hz ADCS/deploy, 1 Hz managers, slow HK, whatever we need. Each owns a thread and respective queued and passive components hangs off these. |
 
-**Health & fault**
+**Health and fault**
 
-| Component | Type | Role |
+| Component | Kind | Role |
 |-----------|------|------|
-| Svc::Health | Queued | Pings queued/active components, strokes the watchdog. `Run` port is **sync** off a rate group and drives `WdogStroke` on that thread → dead tick chain = watchdog not stroked = reset (fail-closed keystone, confirmed from source). Queue exists for the async `PingReturn` from many component threads. |
-| Svc::FatalHandler | Passive | Handles `FW_ASSERT` fatals. |
-| Watchdog driver | Drv | What Health strokes. Backstops software with hardware. |
+| [`Svc::Health`][sdd-health] | Queued | Pings queued/active components and strokes the watchdog. Its `Run` port is sync off a rate group and drives `WdogStroke` on that thread, so a dead tick chain means the watchdog is not stroked, which means a reset. This is the fail-closed keystone. The queue exists for async `PingReturn` from many component threads. |
+| [`Svc::FatalHandler`][sdd-fatalhandler] | Passive | Handles [`FW_ASSERT`][fp-assert] fatals. |
 
-**Memory & buffers**
+**Memory, comms, files, system**
 
-| Component | Type | Role |
+| Component | Kind | Role |
 |-----------|------|------|
-| Svc::BufferManager | Passive | `Fw::Buffer` pools for bulk data (VLF/SCM data plane). No dynamic alloc after init. |
+| [`Svc::BufferManager`][sdd-buffermanager] | Passive | `Fw::Buffer` pools for bulk data. No dynamic allocation after init. |
+| [`Svc::FprimeFramer`][sdd-framer] / [`FprimeDeframer`][sdd-deframer] | Passive | Frame telemetry and events out; deframe uplink into commands. |
+| [`Svc::ComQueue`][sdd-comqueue] | Active | Queues outgoing comm data. |
+| [`Svc::ComStub`][sdd-comstub] / link driver | Passive/Drv | The actual link. Maps to the radio component and the inter-board bus driver. |
+| [`Svc::FileUplink`][sdd-fileuplink] / [`FileDownlink`][sdd-filedownlink] / [`FileManager`][sdd-filemanager] | Active | File transfer to and from ground; on-board file ops. |
+| [`Svc::DpManager`][sdd-dpmanager] / [`DpWriter`][sdd-dpwriter] / [`DpCatalog`][sdd-dpcatalog] | Active | Produce → write with metadata → catalog → downlink on request. |
+| [`Svc::SystemResources`][sdd-sysres] | Passive | CPU / memory / uptime telemetry. |
+| [`Svc::Version`][sdd-version] | Passive | Build and version telemetry. |
 
-**Comms (uplink / downlink)**
+---
 
-| Component | Type | Role |
-|-----------|------|------|
-| Svc::FprimeFramer | Passive | Frames telemetry + events for downlink. |
-| Svc::FprimeDeframer | Passive | Deframes uplink → commands. |
-| Svc::ComQueue | Active | Queues outgoing comm data (newer F´). |
-| Svc::ComStub / link driver | Passive/Drv | The actual link. Maps to the Link/X-UHF radio component + the inter-board bus driver (CSP/CAN, TBD). |
+<!-- F´ v4.2.2 docs. Guides: lib/fprime/docs/<path>.md  SDDs: lib/fprime/<Module>/<Comp>/docs/sdd.md -->
 
-**Files & data products**
+[fp-ports-comps]: https://fprime.jpl.nasa.gov/v4.2.2/docs/user-manual/overview/03-port-comp-top/
+[fp-cmd-evt]: https://fprime.jpl.nasa.gov/v4.2.2/docs/user-manual/overview/04-cmd-evt-chn-prm/
+[fp-sm]: https://fprime.jpl.nasa.gov/v4.2.2/docs/how-to/define-state-machines/
+[fp-amd]: https://fprime.jpl.nasa.gov/v4.2.2/docs/user-manual/design-patterns/app-man-drv/
+[fp-manager-worker]: https://fprime.jpl.nasa.gov/v4.2.2/docs/user-manual/design-patterns/manager-worker/
+[fp-health-pattern]: https://fprime.jpl.nasa.gov/v4.2.2/docs/user-manual/design-patterns/health-checking/
+[fp-rate-group-pattern]: https://fprime.jpl.nasa.gov/v4.2.2/docs/user-manual/design-patterns/rate-group/
+[fp-subtopologies]: https://fprime.jpl.nasa.gov/v4.2.2/docs/user-manual/design-patterns/subtopologies/
+[fp-buffer-pool]: https://fprime.jpl.nasa.gov/v4.2.2/docs/user-manual/framework/memory-management/buffer-pool/
+[fp-mem-alloc]: https://fprime.jpl.nasa.gov/v4.2.2/docs/user-manual/framework/memory-management/memory-allocation/
+[fp-dp]: https://fprime.jpl.nasa.gov/v4.2.2/docs/user-manual/framework/data-products/
+[fp-dp-howto]: https://fprime.jpl.nasa.gov/v4.2.2/docs/how-to/data-products/
+[fp-driver-howto]: https://fprime.jpl.nasa.gov/v4.2.2/docs/how-to/develop-device-driver/
+[fp-radio-howto]: https://fprime.jpl.nasa.gov/v4.2.2/docs/how-to/implement-radio-manager/
+[fp-framing]: https://fprime.jpl.nasa.gov/v4.2.2/docs/how-to/custom-framing/
+[fp-cai]: https://fprime.jpl.nasa.gov/v4.2.2/docs/reference/communication-adapter-interface/
+[fp-ground-if]: https://fprime.jpl.nasa.gov/v4.2.2/docs/user-manual/framework/ground-interface/
+[fp-porting]: https://fprime.jpl.nasa.gov/v4.2.2/docs/how-to/porting-guide/
+[fp-platforms]: https://fprime.jpl.nasa.gov/v4.2.2/docs/user-manual/framework/supported-platforms/
+[fp-baremetal]: https://fprime.jpl.nasa.gov/v4.2.2/docs/user-manual/framework/run-baremetal/
+[fp-assert]: https://fprime.jpl.nasa.gov/v4.2.2/docs/user-manual/framework/assert/
 
-| Component | Type | Role |
-|-----------|------|------|
-| Svc::FileUplink / FileDownlink / FileManager | Active (all three) | File transfer to/from ground; on-board file ops. |
-| Svc::DpManager / DpWriter / DpCatalog | Active (all three) | Produce → write with metadata → catalog → downlink on request. |
+[sdd-health]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/Health/docs/sdd/
+[sdd-ping]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/Ping/docs/sdd/
+[sdd-sched]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/Sched/docs/sdd/
+[sdd-watchdog]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/WatchDog/docs/sdd/
+[sdd-rgdriver]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/RateGroupDriver/docs/sdd/
+[sdd-activerategroup]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/ActiveRateGroup/docs/sdd/
+[sdd-cmddisp]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/CmdDispatcher/docs/sdd/
+[sdd-cmdsequencer]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/CmdSequencer/docs/sdd/
+[sdd-tlmchan]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/TlmChan/docs/sdd/
+[sdd-tlmpacketizer]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/TlmPacketizer/docs/sdd/
+[sdd-eventmanager]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/EventManager/docs/sdd/
+[sdd-textlogger]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/ActiveTextLogger/docs/sdd/
+[sdd-posixtime]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/PosixTime/docs/sdd/
+[sdd-ostime]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/OsTime/docs/sdd/
+[sdd-prmdb]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/PrmDb/docs/sdd/
+[sdd-fatalhandler]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/FatalHandler/docs/sdd/
+[sdd-buffermanager]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/BufferManager/docs/sdd/
+[sdd-framer]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/FprimeFramer/docs/sdd/
+[sdd-deframer]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/FprimeDeframer/docs/sdd/
+[sdd-comqueue]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/ComQueue/docs/sdd/
+[sdd-comstub]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/ComStub/docs/sdd/
+[sdd-fileuplink]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/FileUplink/docs/sdd/
+[sdd-filedownlink]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/FileDownlink/docs/sdd/
+[sdd-filemanager]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/FileManager/docs/sdd/
+[sdd-dpmanager]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/DpManager/docs/sdd/
+[sdd-dpwriter]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/DpWriter/docs/sdd/
+[sdd-dpcatalog]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/DpCatalog/docs/sdd/
+[sdd-sysres]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/SystemResources/docs/sdd/
+[sdd-version]: https://fprime.jpl.nasa.gov/v4.2.2/Svc/Version/docs/sdd/
+[sdd-linuxuart]: https://fprime.jpl.nasa.gov/v4.2.2/Drv/LinuxUartDriver/docs/sdd/
 
-**System**
-
-| Component | Type | Role |
-|-----------|------|------|
-| Svc::SystemResources | Passive | CPU / memory / uptime telemetry. |
-| Svc::Version | Passive | Build / version telemetry. |
-
-
-
-
+[drv-gpio]: https://github.com/nasa/fprime/tree/v4.2.2/Drv/LinuxGpioDriver
+[drv-i2c]: https://github.com/nasa/fprime/tree/v4.2.2/Drv/LinuxI2cDriver
+[drv-spi]: https://github.com/nasa/fprime/tree/v4.2.2/Drv/LinuxSpiDriver
